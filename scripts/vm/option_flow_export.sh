@@ -86,6 +86,8 @@ for symbol in listing["symbols"]:
 say("export done: saved=%d already_had=%d failed=%d" % (saved, skipped, failed))
 sys.exit(1 if failed else 0)
 PY
+RC=$?
 
 # Keep the log small: last 1000 lines.
 if [ -f "$LOG" ] && [ "$(wc -l < "$LOG")" -gt 2000 ]; then tail -n 1000 "$LOG" > "$LOG.tmp" && mv "$LOG.tmp" "$LOG"; fi
+exit $RC
