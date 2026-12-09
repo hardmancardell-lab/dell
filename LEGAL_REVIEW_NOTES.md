@@ -115,3 +115,22 @@ Users enter plan details and holdings manually (no credential sharing). Holdings
 **What counsel should confirm:**
 - That a locally run assistant with these controls is acceptable to describe to users as private to their own machine, and what the privacy policy must say about the hosted copy (a cloud machine reached through a private tunnel) and the redacted question log (see item 3).
 - Whether an assistant that can propose paper orders, even with a confirm step, needs any further disclosure beyond item 5.
+
+## 13. Change of direction: users buy and sell on the platform — OPEN (2026-12-08)
+
+**Decision (founder):** The plan is changing from a research and education product (with paper trading only) to a platform where users BUY AND SELL on the platform, with real orders executed through a licensed partner broker. Nothing is built. Counsel has not reviewed this change. Live trading is not to launch until counsel confirms the structure and any registration is in place; the research/education product continues in the meantime. This changes the premises of items 4 and 5 and of the earlier counsel briefing (which says Dellegate does not execute trades or hold funds).
+
+**What counsel should confirm:**
+- Which structure fits: Dellegate as an introducing broker (broker-dealer registration), Dellegate as an investment adviser using a broker API, a technology vendor to a registered broker, or a partner-firm model where the partner is broker of record. Vendors publish different models (for example Alpaca documents fully disclosed and omnibus models that require a broker-dealer license, and an RIA model without built-in fee and allocation tools); counsel must say which, if any, Dellegate can use.
+- Registration and licensing: federal and state (Louisiana first), FINRA membership if a broker-dealer, SIPC, and what changes for the planned Shreveport RIA given common ownership.
+- The earlier statement in the data-license correspondence that "we are not a broker-dealer": whether it must be corrected or withdrawn.
+- Payment for order flow, referral fees, or any revenue tied to order execution: allowed, disclosed, or avoided.
+- Research-to-order flow: whether guided entry/exit signals, backtest statistics, and the assistant sitting next to a real-money order ticket become recommendations or solicitation; required disclosures at the order ticket, review screen and confirmation.
+- Customer onboarding and obligations: KYC/AML program, customer identification, suitability or best-interest duties, account agreements, margin and options approval if ever offered, statements and tax documents, and who issues them.
+- Funding and custody: bank linking and ACH, holds, handling of customer funds, SIPC and clearing disclosures.
+- Market data: real-time versus delayed display, exchange agreements and professional/non-professional classification, redistribution limits on current vendors (several free plans are personal-use only).
+- Records, supervision and cybersecurity obligations that attach (books and records, Reg S-P/S-ID, incident response), and the privacy policy changes (it currently says the app holds no account credentials and keeps some tools browser-only).
+- App-store rules for a trading app.
+- Marketing: what can be said about trading features before they are approved or launched (the design collaborator agreement forbids describing them as available).
+
+**Related documents:** Business plan (design collaborator edition) section 4.1 lists the open product decisions; vendor prices and vendor-stated regulatory models are in the API audit folder (PRICES.md). The financial model has not been rebuilt for this change.
