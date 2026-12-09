@@ -8,8 +8,16 @@ const SITE_GATE_COOKIE = "site_access";
 /**
  * Reachable WITHOUT the site-password cookie: the gate page and the endpoint that sets the cookie. (Before this was
  * checked ahead of the cookie test, /gate redirected to itself whenever SITE_ACCESS_PASSWORD was set.)
+ *
+ * Also the two pages a password-reset email lands on, /auth/callback and /reset-password. DECISION: they sit OUTSIDE
+ * the site gate because the emailed link is often opened on a phone or a browser that never entered the beta passcode;
+ * the gate redirect would send that user to /gate, which then sends them to "/", dropping the one-time reset token.
+ * They expose nothing: /auth/callback only does anything for a valid unused recovery token, and /reset-password can
+ * only change a password for a browser that holds the resulting session. They also skip the Supabase user session
+ * check (the user is signed out by definition). The REQUEST for a link, /forgot-password and /api/auth/forgot-password,
+ * stays behind the gate like /login and /signup (see PUBLIC_PATH_PREFIXES).
  */
-const GATE_EXEMPT_PREFIXES = ["/gate", "/api/gate"];
+const GATE_EXEMPT_PREFIXES = ["/gate", "/api/gate", "/auth/callback", "/reset-password"];
 
 /**
  * Callers that cannot hold a browser session at all (GitHub Actions, Twilio, an email link, a survey link) and that
@@ -30,10 +38,12 @@ const PUBLIC_PATH_PREFIXES = [
   "/client",
   "/login",
   "/signup",
+  "/forgot-password",
   "/gate",
   "/api/admin",
   "/api/client",
   "/api/gate",
+  "/api/auth/forgot-password", // rate-limited public endpoint that requests a reset email (src/lib/auth/forgot-password.ts)
   // Admin-only API routes that don't live under /api/admin: each route checks the admin session itself
   // (isAdminSessionValid), so they shouldn't also require a regular-user Supabase session.
   "/api/advisor",

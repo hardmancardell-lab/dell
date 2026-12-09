@@ -90,6 +90,17 @@ const ROWS: Row[] = [
   R(true, "admin", "/", "LOGIN"), R(true, "viewAs", "/", "ALLOW"), R(true, "viewAsNoAdmin", "/", "LOGIN"), R(true, "viewAsRawAdmin", "/", "LOGIN"),
   R(true, "gateOnly", "/admin/clients", "ALLOW"), R(true, "gateOnly", "/client/abc", "ALLOW"),
   R(true, "gateOnly", "/api/admin/login", "ALLOW", "POST"), R(true, "gateOnly", "/api/client/abc/verify", "ALLOW", "POST"),
+  // password recovery. The request side (/forgot-password + its API) is public to signed-out users but stays BEHIND the
+  // site gate like /login; the link-landing side (/auth/callback, /reset-password) is outside the gate too, because the
+  // emailed link is often opened on a device that never entered the passcode (the gate would drop the one-time token).
+  R(true, "anon", "/forgot-password", "GATE"), R(true, "gateOnly", "/forgot-password", "ALLOW"), R(false, "anon", "/forgot-password", "ALLOW"),
+  R(true, "anon", "/api/auth/forgot-password", "401", "POST", "gate_required"), R(true, "gateOnly", "/api/auth/forgot-password", "ALLOW", "POST"), R(false, "anon", "/api/auth/forgot-password", "ALLOW", "POST"),
+  R(true, "anon", "/auth/callback", "ALLOW"), R(true, "anon", "/reset-password", "ALLOW"), R(false, "anon", "/auth/callback", "ALLOW"), R(false, "anon", "/reset-password", "ALLOW"),
+  R(true, "expired", "/reset-password", "ALLOW"), R(true, "user", "/reset-password", "ALLOW"),
+  // ...and nothing next to them became public by accident
+  R(true, "gateOnly", "/api/auth/other", "401", "POST", "auth_required"), R(true, "gateOnly", "/api/auth/forgot-passwordx", "401", "POST", "auth_required"),
+  R(true, "gateOnly", "/forgot-passwordx", "LOGIN"), R(true, "gateOnly", "/reset-passwordx", "LOGIN"), R(true, "anon", "/reset-passwordx", "GATE"),
+  R(true, "gateOnly", "/auth/callbackx", "LOGIN"), R(true, "gateOnly", "/auth/other", "LOGIN"), R(true, "anon", "/auth/callback/../x", "GATE"),
   // market-data APIs that must need a user session: JSON 401 for /api, redirect for pages
   ...["/api/gamma-heat-map", "/api/anchored-volume-profile", "/api/option-flow", "/api/crypto-watchlist", "/api/my-portfolio", "/api/journal", "/api/assistant/chat"].map((p) => R(true, "gateOnly", p, "401", "GET", "auth_required")),
   ...["/api/gamma-heat-map", "/api/option-flow"].map((p) => R(false, "anon", p, "401", "GET", "auth_required")),
