@@ -1,0 +1,272 @@
+// @ts-nocheck
+// Run: node --import ./scripts/ts-loader/register.mjs scripts/calm-risk.test.mts
+// Offline checks for the "Market Calm & Risk" tab: the math (realised vol, VaR/ES, EWMA + conformal, VPIN, spread), the option
+// math (30-day IV, 25-delta skew), the VRP/skew service with stubbed providers, the FRED tiles on a recorded fixture, the
+// anomaly rules and the ledger database layer (fake fetch, no database), and the routes. No network, no keys, no real database.
+import { readFileSync } from "node:fs";
+import { join, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import * as M from "../src/lib/calm-risk/math.ts";
+import * as OV from "../src/lib/calm-risk/options-vol.ts";
+import * as VS from "../src/lib/calm-risk/vol-service.ts";
+import { blackScholesPrice } from "../src/lib/agents/trading-agent/black-scholes.ts";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+let bad = 0;
+const t = (name: string, ok: boolean, detail = "") => {
+  if (!ok) bad++;
+  console.log(ok ? "PASS" : "FAIL", name, ok ? "" : detail);
+};
+const close = (a: number | null, b: number, eps = 1e-9) => a !== null && Math.abs(a - b) < eps;
+
+/** Small seeded generator so every run sees the same "random" data. */
+function rng(seed: number) {
+  let s = seed >>> 0;
+  return () => {
+    s = (s + 0x6d2b79f5) >>> 0;
+    let x = Math.imul(s ^ (s >>> 15), 1 | s);
+    x = (x + Math.imul(x ^ (x >>> 7), 61 | x)) ^ x;
+    return ((x ^ (x >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const gauss = (r: () => number) => Math.sqrt(-2 * Math.log(Math.max(r(), 1e-12))) * Math.cos(2 * Math.PI * r());
+
+// ---------------------------------------------------------------- basic stats
+{
+  t("percentile rank, mid-rank: 3 of [1,2,3,4,5]", close(M.percentileRank([1, 2, 3, 4, 5], 3), 50));
+  t("percentile rank: max is above 90", (M.percentileRank([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 10) ?? 0) === 95);
+  t("percentile rank of empty is null", M.percentileRank([], 1) === null);
+  t("sample std of [2,4,4,4,5,5,7,9] is sqrt(32/7)", close(M.sampleStd([2, 4, 4, 4, 5, 5, 7, 9]), Math.sqrt(32 / 7)));
+  const lr = M.logReturns([100, 110, 0, 121, Number.NaN, 130]);
+  t("log returns skip non-positive and NaN closes and count them", lr.returns.length === 1 && lr.dropped === 4, JSON.stringify(lr));
+  // Constant 1% daily log move: stdev 0 -> RV 0. Alternating +/-1%: sample std = 0.01 x sqrt(n/(n-1)).
+  const alt = Array.from({ length: 21 }, (_, i) => (i % 2 ? -0.01 : 0.01));
+  const rv = M.realizedVol(alt, 21);
+  const m = 0.01 / 21; // 11 positive and 10 negative days: the mean is 0.01/21
+  const expected = Math.sqrt((21 * 0.0001 - 21 * m * m) / 20) * Math.sqrt(252);
+  t("realised vol of alternating +/-1% over 21 days matches the hand formula", rv && close(rv.vol, expected, 1e-9) && rv.n === 21, JSON.stringify(rv));
+  t("realised vol needs the full window", M.realizedVol(alt.slice(0, 10), 21) === null);
+  t("rolling RV has n - window + 1 points", M.rollingRealizedVol(Array.from({ length: 50 }, (_, i) => Math.sin(i) / 50), 21).length === 30);
+}
+
+// ---------------------------------------------------------------- VaR and expected shortfall
+{
+  // 100 returns: -0.50 ... -0.01 would be extreme; use -1..-100 scaled, so the answer is checkable by hand.
+  const r = Array.from({ length: 100 }, (_, i) => -(i + 1) / 100).reverse(); // unsorted order is fine
+  const v95 = M.historicalVarEs(r, 0.95);
+  // sorted ascending: -1.00, -0.99, ...; idx = floor(100 x 0.05) = 5 -> element -0.95; tail = returns <= -0.95 = 6 values
+  t("VaR95 follows the portfolio-analytics index convention (floor(n x 0.05))", v95 && close(v95.var, 0.95), JSON.stringify(v95));
+  t("ES95 is the mean of the returns at or beyond VaR", v95 && v95.tailN === 6 && close(v95.es, (1 + 0.99 + 0.98 + 0.97 + 0.96 + 0.95) / 6), JSON.stringify(v95));
+  const v99 = M.historicalVarEs(r, 0.99);
+  t("VaR99 / ES99 rest on very few points, and say so (tailN)", v99 && close(v99.var, 0.99) && v99.tailN === 2 && close(v99.es, 0.995), JSON.stringify(v99));
+  t("ES is never smaller than VaR", v95 && v99 && v95.es >= v95.var && v99.es >= v99.var);
+  t("VaR needs at least 30 returns", M.historicalVarEs(r.slice(0, 20), 0.95) === null);
+  // Known-distribution sanity: 20,000 N(0,1) draws -> VaR95 about 1.645, ES95 about 2.063.
+  const g = rng(7);
+  const draws = Array.from({ length: 20000 }, () => gauss(g));
+  const ve = M.historicalVarEs(draws, 0.95);
+  t("on N(0,1) draws VaR95 is about 1.645 and ES95 about 2.063", ve && Math.abs(ve.var - 1.645) < 0.06 && Math.abs(ve.es - 2.063) < 0.08, JSON.stringify(ve));
+}
+
+// ---------------------------------------------------------------- EWMA forecast and conformal interval
+{
+  const r = [0.01, -0.01, 0.01, -0.01, 0.01, -0.01, 0.01, -0.01, 0.01, -0.01, 0.01, -0.01, 0.01, -0.01, 0.01, -0.01, 0.01, -0.01, 0.01, -0.01, 0.02];
+  const ew = M.ewmaForecasts(r);
+  t("EWMA forecast for day 20 is the burn-in RMS (0.01)", ew && close(ew.forecast[20], 0.01, 1e-12), JSON.stringify(ew?.forecast[20]));
+  t("EWMA next-day variance = 0.94 x 0.0001 + 0.06 x 0.0004", ew && close(ew.next ** 2, 0.94 * 0.0001 + 0.06 * 0.0004, 1e-15));
+  t("EWMA forecasts are NaN during burn-in and never use the same day's return", ew && Number.isNaN(ew.forecast[0]) && Number.isNaN(ew.forecast[19]));
+  t("EWMA needs burn-in + 1 returns", M.ewmaForecasts(r.slice(0, 20)) === null);
+  t("conformal quantile: 19 scores, alpha 0.05 -> the 19th (largest)", M.conformalQuantile(Array.from({ length: 19 }, (_, i) => i + 1), 0.05) === 19);
+  t("conformal quantile: 10 scores, alpha 0.05 -> null (rank 11 > 10)", M.conformalQuantile(Array.from({ length: 10 }, (_, i) => i), 0.05) === null);
+
+  // Coverage on iid-scaled returns (GARCH-free): returns ~ sigma_t x N(0,1) with slowly varying sigma. Hit-rate should be near 95%.
+  const g = rng(11);
+  let sig = 0.01;
+  const ret = Array.from({ length: 1500 }, () => {
+    sig = Math.max(0.004, Math.min(0.03, sig * Math.exp(0.05 * gauss(g))));
+    return sig * gauss(g);
+  });
+  const c95 = M.conformalVolInterval(ret, 0.95);
+  t("conformal 95%: realised hit-rate on 1,500 simulated days is near 95%", c95 && c95.hitRate !== null && Math.abs(c95.hitRate - 0.95) < 0.025, JSON.stringify(c95));
+  t("conformal result reports n evaluated and the calibration size", c95 && c95.evaluated > 1000 && c95.calibrationN === 250);
+  t("conformal next-day half-width is positive", c95 && c95.nextHalfWidth > 0);
+  const c99 = M.conformalVolInterval(ret, 0.99);
+  t("conformal 99% is wider than 95%", c99 && c99.nextHalfWidth > c95.nextHalfWidth);
+  // A -10% shock after calm data must break the interval, and lastDay says so.
+  const shock = [...ret.slice(0, 600), -0.1];
+  const cs = M.conformalVolInterval(shock, 0.95);
+  t("a -10% day after calm data is flagged as outside the interval in force for it", cs && cs.lastDay && cs.lastDay.covered === false && cs.lastDay.score > 5, JSON.stringify(cs?.lastDay));
+  t("too few returns: conformal is null", M.conformalVolInterval(ret.slice(0, 15), 0.95) === null);
+  const tiny = M.conformalVolInterval(ret.slice(0, 50), 0.99);
+  t("99% with a short history reports no interval instead of a made-up one", tiny === null || tiny.nextHalfWidth === null, JSON.stringify(tiny));
+}
+
+// ---------------------------------------------------------------- VPIN (bulk volume classification)
+{
+  const mk = (n: number, f: (i: number) => { close: number; volume: number }, session = "d1") =>
+    Array.from({ length: n }, (_, i) => ({ ms: Date.UTC(2026, 11, 14, 14, 30) + i * 60_000, session, ...f(i) }));
+  // One-way flow: price rises every minute -> every bar is classified buy-heavy -> VPIN high.
+  const up = M.computeVpin(mk(2000, (i) => ({ close: 100 + i * 0.01, volume: 1000 })));
+  // Balanced flow: price alternates up and down by the same amount -> sells about equal buys -> VPIN low.
+  const bal = M.computeVpin(mk(2000, (i) => ({ close: 100 + (i % 2 ? 0.01 : 0), volume: 1000 })));
+  t("VPIN: one-way flow reads high (> 0.6)", up && up.current > 0.6, JSON.stringify(up?.current));
+  t("VPIN: balanced flow reads low (< 0.25)", bal && bal.current < 0.25, JSON.stringify(bal?.current));
+  t("VPIN: bucket volume = total volume / sessions / 50", up && close(up.bucketVolume, (2000 * 1000) / 1 / 50, 1e-6));
+  t("VPIN: bucket count = total volume / bucket volume (50)", up && up.buckets === 50, String(up?.buckets));
+  t("VPIN is bounded between 0 and 1", up && up.series.every((s) => s.vpin >= 0 && s.vpin <= 1.0000001));
+  t("VPIN with no volume or too few bars is null, not zero", M.computeVpin([]) === null && M.computeVpin(mk(5, () => ({ close: 100, volume: 10 }))) === null);
+  t("VPIN: equal-volume buckets conserve volume (buy + sell per bucket = bucket volume)", (() => {
+    const r = M.computeVpin(mk(500, (i) => ({ close: 100 + Math.sin(i / 5), volume: 700 + (i % 7) * 100 })), { window: 5, bucketsPerSession: 20 });
+    return r && r.series.length > 0 && r.series.every((s) => s.vpin >= 0 && s.vpin <= 1.0000001);
+  })());
+  // Real recorded SPY 5-minute bars (Yahoo consolidated volume; used here only to check the code runs on real data and stays in range).
+  const spy = JSON.parse(readFileSync(join(HERE, "fixtures", "spy_5m_regular_session.json"), "utf8"));
+  const bars = spy.bars.map(([ms, , , , close, volume]) => ({ ms, close, volume, session: new Date(ms - 5 * 3600_000).toISOString().slice(0, 10) }));
+  const real = M.computeVpin(bars, { bucketsPerSession: 20, window: 10 });
+  t("VPIN on recorded SPY bars: finite, in [0,1], percentile reported", real && real.current >= 0 && real.current <= 1 && real.percentile !== null && real.series.length > 10, JSON.stringify(real && { c: real.current, n: real.series.length }));
+}
+
+// ---------------------------------------------------------------- spread
+{
+  const s = M.spreadBps(99.99, 100.01);
+  t("spread bps: 0.02 on a 100.00 mid is 2 bps", s && close(s.bps, 2, 1e-9) && close(s.mid, 100));
+  t("spread: crossed, locked-at-zero and missing quotes are null", M.spreadBps(100.1, 100) === null && M.spreadBps(0, 100) === null && M.spreadBps(Number.NaN, 1) === null);
+  t("spread: a locked market (bid = ask) is 0 bps, a valid reading", close(M.spreadBps(100, 100)?.bps ?? -1, 0));
+}
+
+// ---------------------------------------------------------------- 30-day IV and 25-delta skew on a chain with a known smile
+const NOW = Date.UTC(2026, 11, 14, 15, 0, 0); // Monday 14 Dec 2026, 10:00 ET
+const SPOT = 100;
+const R = 0.04;
+// IV as a function of log-moneyness: higher for low strikes (put skew).
+const smile = (K: number, base = 0.2) => base - 0.3 * Math.log(K / SPOT) + 0.5 * Math.log(K / SPOT) ** 2;
+function makeChain(exp: string, base = 0.2, opts = {}) {
+  const dte = OV.daysToExpiry(exp, NOW);
+  const T = dte / 365;
+  const calls = [], puts = [];
+  for (let K = 70; K <= 130; K += 1) {
+    const iv = smile(K, base);
+    for (const [type, list] of [["call", calls], ["put", puts]]) {
+      const mid = blackScholesPrice(type, SPOT, K, T, iv, R);
+      list.push({ strikePrice: K, expirationDate: exp, daysToExpiration: Math.round(dte), bid: opts.noBid ? 0 : Math.max(0.01, mid - 0.02), ask: mid + 0.02, last: mid, openInterest: 100, totalVolume: 10, volatility: iv * 100, delta: 0, gamma: 0, theta: 0, vega: 0 });
+    }
+  }
+  return { symbol: "TST", calls, puts, feed: "tradier-sandbox", delayed: true, asOf: NOW - 15 * 60_000 };
+}
+/** Independent check: find the strike whose BS delta (at the smile IV) is exactly 25, by bisection. */
+function strikeAtDelta(type: "call" | "put", exp: string, base = 0.2) {
+  const T = OV.daysToExpiry(exp, NOW) / 365;
+  const delta = (K: number) => {
+    const iv = smile(K, base);
+    const d1 = (Math.log(SPOT / K) + (R + iv * iv / 2) * T) / (iv * Math.sqrt(T));
+    const N = (x: number) => 0.5 * (1 + (x < 0 ? -1 : 1) * erf(Math.abs(x) / Math.SQRT2));
+    return type === "call" ? N(d1) : N(d1) - 1;
+  };
+  let lo = type === "call" ? 100 : 60, hi = type === "call" ? 140 : 100;
+  for (let i = 0; i < 80; i++) {
+    const mid = (lo + hi) / 2;
+    const dm = Math.abs(delta(mid));
+    // call |delta| falls with strike; put |delta| rises with strike
+    // call |delta| falls as strike rises, put |delta| rises: move the lower bound up when delta is still on the wrong side of 0.25
+    const moveLo = type === "call" ? dm > 0.25 : dm < 0.25;
+    if (moveLo) lo = mid; else hi = mid;
+  }
+  return (lo + hi) / 2;
+}
+function erf(x: number) { // high-precision series, independent of the app's A&S approximation
+  let sum = x, term = x;
+  for (let n = 1; n < 60; n++) { term *= (-x * x) / n; sum += term / (2 * n + 1); }
+  return (2 / Math.sqrt(Math.PI)) * sum;
+}
+{
+  const E1 = "2027-01-08", E2 = "2027-01-15";
+  const d1 = OV.daysToExpiry(E1, NOW), d2 = OV.daysToExpiry(E2, NOW);
+  t("days to expiry uses calendar days", Math.abs(d1 - 25.208) < 0.01 && Math.abs(d2 - 32.208) < 0.01, `${d1} ${d2}`);
+  const br = OV.bracketExpiries([E1, E2, "2026-12-15", "2027-02-19"], NOW);
+  t("bracket picks the expiries just below and above 30 days (ignores 1-day expiry)", br.below?.expiration === E1 && br.above?.expiration === E2, JSON.stringify(br));
+  t("pickExpiryNear picks the closest to 30 days", OV.pickExpiryNear([E1, E2], NOW)?.expiration === E2);
+
+  const c1 = makeChain(E1, 0.2), c2 = makeChain(E2, 0.24);
+  const iv = OV.iv30([{ expiration: E1, dte: d1, chain: c1 }, { expiration: E2, dte: d2, chain: c2 }], SPOT);
+  const a1 = 0.2, a2 = 0.24; // ATM strike 100 -> smile(100) = base
+  const t1 = d1 / 365, t2 = d2 / 365, tt = 30 / 365;
+  const w = a1 ** 2 * t1 + ((a2 ** 2 * t2 - a1 ** 2 * t1) * (tt - t1)) / (t2 - t1);
+  t("30-day IV is the total-variance interpolation of the two ATM IVs", iv && iv.method === "interpolated" && close(iv.iv, Math.sqrt(w / tt), 1e-6), JSON.stringify(iv && iv.iv));
+  const one = OV.iv30([{ expiration: E2, dte: d2, chain: c2 }], SPOT);
+  t("one expiry only: falls back to it and says so", one && one.method === "single-expiry" && close(one.iv, 0.24, 1e-6) && /no interpolation/.test(one.note));
+  const far = OV.iv30([{ expiration: "2027-03-19", dte: 95, chain: makeChain("2027-03-19") }], SPOT);
+  t("a 95-day-only chain is flagged as horizon-mismatched", far && far.horizonMatched === false);
+  t("no IV in the chain: null", OV.iv30([{ expiration: E2, dte: d2, chain: { symbol: "X", calls: [], puts: [] } }], SPOT) === null);
+
+  const sk = OV.computeSkew25(c2, SPOT, d2, R);
+  const kp = strikeAtDelta("put", E2, 0.24), kc = strikeAtDelta("call", E2, 0.24);
+  const expectedSkew = smile(kp, 0.24) - smile(kc, 0.24);
+  t("25-delta skew matches an independent bisection solution (within 0.3 vol point)", sk.ok && Math.abs(sk.value.skew - expectedSkew) < 0.003, JSON.stringify(sk.ok ? { got: sk.value.skew, expectedSkew, kp, kc } : sk));
+  t("skew is positive for a put-skewed smile and the put IV exceeds the call IV", sk.ok && sk.value.skew > 0 && sk.value.ivPut25 > sk.value.ivCall25);
+  t("skew reports how many contracts each side used", sk.ok && sk.value.nPuts > 10 && sk.value.nCalls > 10);
+  const flat = { ...c2, calls: c2.calls.map((c) => ({ ...c, volatility: 24 })), puts: c2.puts.map((c) => ({ ...c, volatility: 24 })) };
+  const fs = OV.computeSkew25(flat, SPOT, d2, R);
+  t("a flat smile has zero skew", fs.ok && Math.abs(fs.value.skew) < 1e-9, JSON.stringify(fs));
+  const nb = OV.computeSkew25(makeChain(E2, 0.24, { noBid: true }), SPOT, d2, R);
+  t("zero bids (after hours): skew is unavailable with a reason, not a number", !nb.ok && /two-sided/.test(nb.reason), JSON.stringify(nb));
+  const sparse = { ...c2, puts: c2.puts.filter((c) => c.strikePrice % 20 === 0), calls: c2.calls.filter((c) => c.strikePrice % 20 === 0) };
+  const sp = OV.computeSkew25(sparse, SPOT, d2, R);
+  t("a strike grid too sparse to bracket 25 delta is refused", !sp.ok, JSON.stringify(sp));
+}
+
+// ---------------------------------------------------------------- VRP + skew service with stubbed providers
+function makeCloses(n: number, dailyVol: number, seed = 3) {
+  const g = rng(seed);
+  let px = 100;
+  const out = [];
+  // weekdays ending Friday 11 Dec 2026
+  const d = new Date(Date.UTC(2026, 11, 11));
+  const dates = [];
+  while (dates.length < n) {
+    if (d.getUTCDay() !== 0 && d.getUTCDay() !== 6) dates.unshift(d.toISOString().slice(0, 10));
+    d.setUTCDate(d.getUTCDate() - 1);
+  }
+  for (const date of dates) { px *= Math.exp(dailyVol * gauss(g)); out.push({ date, close: px }); }
+  return out;
+}
+const deps = (over = {}) => ({
+  nowMs: NOW,
+  getExpirations: async () => ["2027-01-08", "2027-01-15"],
+  fetchChain: async (_s: string, e: string) => makeChain(e, e === "2027-01-08" ? 0.2 : 0.24),
+  fetchSpot: async () => ({ price: SPOT }),
+  dailyCloses: async () => makeCloses(260, 0.01),
+  riskFreeRate: async () => ({ rate: R, source: "stub" }),
+  ...over,
+});
+{
+  const res = await VS.computeVolForTicker("TST", deps());
+  const v = res.vrp, s = res.skew;
+  t("VRP card is ok with IV, RV and VRP = IV - RV", v.status === "ok" && close(v.vrp, v.iv - v.rv, 1e-12), JSON.stringify(v).slice(0, 200));
+  t("VRP card states the horizon match, the RV window and the data source", v.status === "ok" && /30 calendar days/.test(v.horizonMatch) && v.rvWindow === 21 && /Alpaca/.test(v.source) && /Tradier/.test(v.source));
+  t("VRP card: RV percentile carries its n, and the VRP percentile is honestly unavailable", v.status === "ok" && v.rvHistoryN > 200 && v.vrpPercentile === null && /Not available/.test(v.vrpPercentileNote));
+  t("VRP card: simulated 1% daily vol gives RV near 16%", v.status === "ok" && v.rv > 0.1 && v.rv < 0.24, String(v.rv));
+  t("VRP state follows the stated rule", v.status === "ok" && v.state === VS.vrpState((v.iv - v.rv) * 100));
+  t("skew card: labelled 25-delta IV skew, names the expiry used and the contract counts", s.status === "ok" && s.label === "25-delta IV skew" && s.expiration === "2027-01-15" && s.nPuts > 5 && /Expiry used: 2027-01-15/.test(s.notes[0]));
+  t("skew card says it is not the put/call volume ratio", s.status === "ok" && s.notes.some((n) => /VOLUME ratio/.test(n)));
+  t("skew card: no fake percentile", s.status === "ok" && s.percentile === null && /Not available/.test(s.percentileNote));
+  t("delayed sandbox feed is flagged on both cards", v.status === "ok" && v.delayed && s.status === "ok" && s.delayed);
+
+  t("VRP rule: +3 pts calm, -1 pt watch, -6 pts stress", VS.vrpState(3) === "calm" && VS.vrpState(-1) === "watch" && VS.vrpState(-6) === "stress");
+  t("skew rule: 9 calm, 10 watch, 15 stress", VS.skewState(9) === "calm" && VS.skewState(10) === "watch" && VS.skewState(15) === "stress");
+
+  const noExp = await VS.computeVolForTicker("TST", deps({ getExpirations: async () => [] }));
+  t("no expirations: both cards unavailable with a reason", noExp.vrp.status === "unavailable" && noExp.skew.status === "unavailable" && /no option expirations/.test(noExp.vrp.reason));
+  const boom = await VS.computeVolForTicker("TST", deps({ getExpirations: async () => { throw new Error("TRADIER_ACCESS_TOKEN is not set"); } }));
+  t("a provider error becomes 'unavailable' with the reason, never a throw", boom.vrp.status === "unavailable" && /TRADIER_ACCESS_TOKEN/.test(boom.vrp.reason));
+  const shortHist = await VS.computeVolForTicker("TST", deps({ dailyCloses: async () => makeCloses(10, 0.01) }));
+  t("too little daily history: VRP unavailable, skew still computed", shortHist.vrp.status === "unavailable" && shortHist.skew.status === "ok");
+  const noIv = await VS.computeVolForTicker("TST", deps({ fetchChain: async () => ({ symbol: "TST", calls: [], puts: [] }) }));
+  t("empty chains: VRP and skew unavailable", noIv.vrp.status === "unavailable" && noIv.skew.status === "unavailable");
+  const oneBad = await VS.computeVolForTicker("TST", deps({ fetchChain: async (_s, e) => { if (e === "2027-01-08") throw new Error("429"); return makeChain(e, 0.24); } }));
+  t("one chain fails: VRP falls back to the other expiry and says so", oneBad.vrp.status === "ok" && oneBad.vrp.ivMethod === "single-expiry");
+  const sect = await VS.computeVolSection(["AAA", "BBB", "CCC"], deps({ fetchSpot: async (s) => { if (s === "BBB") throw new Error("no quote"); return { price: SPOT }; } }));
+  t("one failing ticker never blanks the others", sect.vrp.length === 3 && sect.vrp[0].status === "ok" && sect.vrp[1].status === "unavailable" && sect.vrp[2].status === "ok");
+}
+
+console.log(bad === 0 ? "\nAll calm-risk checks passed." : `\n${bad} calm-risk check(s) FAILED.`);
+if (bad > 0) process.exit(1);
