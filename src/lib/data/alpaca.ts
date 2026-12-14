@@ -240,6 +240,7 @@ export async function fetchCorporateActions(symbol: string, startMs: number, end
 
 interface AlpacaSnapshotResponse {
   latestTrade?: { p?: number; t?: string };
+  latestQuote?: { bp?: number; ap?: number; bs?: number; as?: number; t?: string };
   dailyBar?: { v?: number };
 }
 
@@ -268,6 +269,31 @@ export async function fetchQuote(symbol: string): Promise<MarketQuote> {
     feed: "iex",
     ...(asOf !== undefined ? { asOf, delayed: Date.now() - asOf > DELAYED_AFTER_MS } : {}),
   };
+}
+
+/** The latest IEX top-of-book quote (bid and ask of ONE exchange, not the national best bid and offer). */
+export interface TopOfBook {
+  symbol: string;
+  bid: number;
+  ask: number;
+  /** Epoch ms of the quote, or null when the provider gave none. */
+  quoteTimeMs: number | null;
+  feed: "iex";
+}
+
+/**
+ * Latest quote from the same snapshot endpoint as fetchQuote (feed=iex). On the free/Basic plan this is IEX's own top of book, so the
+ * spread it implies is usually WIDER than the true national best bid/offer and is not the NBBO. Throws NoPriceError when the snapshot has
+ * no usable bid and ask (never returns zeros).
+ */
+export async function fetchTopOfBook(symbol: string): Promise<TopOfBook> {
+  const sym = normalizeSymbol(symbol);
+  const data = await fetchAlpaca<AlpacaSnapshotResponse>(`/stocks/${encodeURIComponent(sym)}/snapshot`, { feed: "iex" }, 30);
+  const bid = data.latestQuote?.bp;
+  const ask = data.latestQuote?.ap;
+  if (!isUsablePrice(bid) || !isUsablePrice(ask)) throw new NoPriceError("Alpaca", sym, "snapshot has no usable bid and ask");
+  const t = data.latestQuote?.t ? Date.parse(data.latestQuote.t) : NaN;
+  return { symbol: sym, bid, ask, quoteTimeMs: Number.isFinite(t) ? t : null, feed: "iex" };
 }
 
 // Options market data lives under a different versioned base than stocks

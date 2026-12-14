@@ -10,6 +10,11 @@ import * as M from "../src/lib/calm-risk/math.ts";
 import * as OV from "../src/lib/calm-risk/options-vol.ts";
 import * as VS from "../src/lib/calm-risk/vol-service.ts";
 import * as MS from "../src/lib/calm-risk/macro-service.ts";
+import * as VP from "../src/lib/calm-risk/vpin-service.ts";
+import * as SP from "../src/lib/calm-risk/spread-service.ts";
+import { ASSISTANT_SYSTEM_PROMPT } from "../src/lib/agents/assistant/system-prompt.ts";
+import { setFakeEnv, install, json, calls } from "./fixtures/fake-fetch.mts";
+import * as alpaca from "../src/lib/data/alpaca.ts";
 import { blackScholesPrice } from "../src/lib/agents/trading-agent/black-scholes.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -303,6 +308,81 @@ const fredDeps = (over = {}) => ({
   const sparse = MS.buildTile(MS.MACRO_TILES[0], [{ date: "2026-12-01", value: 20 }, { date: "2026-12-02", value: 21 }]);
   t("fewer than 30 observations: no percentile is produced", "reason" in sparse && /at least 30/.test(sparse.reason));
   t("state thresholds: 74 calm, 75 watch, 90 stress", MS.stateFromStressPercentile(74) === "calm" && MS.stateFromStressPercentile(75) === "watch" && MS.stateFromStressPercentile(90) === "stress");
+}
+
+
+// ---------------------------------------------------------------- VPIN service
+function minuteBars(sessions: string[], seed = 5, withExtended = true) {
+  const g = rng(seed);
+  const out = [];
+  let px = 100;
+  for (const day of sessions) {
+    const [y, m, d] = day.split("-").map(Number);
+    const open = Date.UTC(y, m - 1, d, 14, 30); // 9:30 EST (December)
+    for (let i = -(withExtended ? 30 : 0); i < 390; i++) {
+      px *= Math.exp(0.0005 * gauss(g));
+      out.push({ datetime: open + i * 60_000, close: px, volume: Math.round(500 + 400 * g()) });
+    }
+  }
+  return out;
+}
+const vpDeps = (bars, over = {}) => ({ nowMs: NOW, fetchMinuteBars: async () => bars, ...over });
+{
+  const days = ["2026-12-07", "2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11"];
+  const c = await VP.computeVpinForTicker("TST", vpDeps(minuteBars(days)));
+  t("VPIN card: ok, labelled bar-approximated / IEX volume only", c.status === "ok" && c.label === "VPIN (bar-approximated, IEX volume only)" && /IEX volume only/.test(c.notes.join(" ")), JSON.stringify(c).slice(0, 160));
+  t("VPIN card: extended-hours bars are dropped (5 sessions, about 50 buckets each)", c.status === "ok" && c.sessions === 5 && c.buckets >= 245 && c.buckets <= 252, JSON.stringify([c.sessions, c.buckets]));
+  t("VPIN card: percentile with its n, and a state from the stated rule", c.status === "ok" && c.seriesN === c.buckets - 49 && c.percentile >= 0 && c.percentile <= 100 && /75th/.test(c.stateRule) && /overlap/.test(c.stateRule));
+  t("VPIN card says it is a proxy, not tick-level, and contested", c.status === "ok" && c.notes.some((n) => /not tick-level/.test(n)) && c.notes.some((n) => /Andersen and Bondarenko/.test(n)));
+  const two = await VP.computeVpinForTicker("TST", vpDeps(minuteBars(days.slice(0, 2))));
+  t("fewer than 3 sessions of bars: unavailable with the reason", two.status === "unavailable" && /at least 3/.test(two.reason));
+  const err = await VP.computeVpinForTicker("TST", vpDeps([], { fetchMinuteBars: async () => { throw new Error("ALPACA_API_KEY_ID / ALPACA_SECRET_KEY are not set."); } }));
+  t("provider error: unavailable with the reason", err.status === "unavailable" && /ALPACA_API_KEY_ID/.test(err.reason));
+  const only = await VP.computeVpinForTicker("TST", vpDeps(minuteBars(["2026-12-05"])));
+  t("a Saturday of bars (not a regular session) yields nothing", only.status === "unavailable");
+  const sec = await VP.computeVpinSection(["A", "B"], vpDeps(minuteBars(days), { fetchMinuteBars: async (s) => { if (s === "B") throw new Error("boom"); return minuteBars(days); } }));
+  t("VPIN section isolates a failing ticker", sec.cards[0].status === "ok" && sec.cards[1].status === "unavailable");
+}
+
+// ---------------------------------------------------------------- quoted spread + Alpaca top of book (fake fetch)
+{
+  const now = NOW;
+  const fresh = now - 60_000;
+  const sec = await SP.computeSpreadSection(["SPY", "OLD", "BAD", "ERR"], {
+    nowMs: now,
+    fetchTopOfBook: async (s) => {
+      if (s === "SPY") return { bid: 599.99, ask: 600.01, quoteTimeMs: fresh };
+      if (s === "OLD") return { bid: 99.9, ask: 100.1, quoteTimeMs: now - 3 * 3600_000 };
+      if (s === "BAD") return { bid: 100.2, ask: 100.1, quoteTimeMs: fresh };
+      throw new Error("no keys");
+    },
+  });
+  const [spy, old, bad2, err] = sec.rows;
+  t("spread: SPY 0.02 on 600 is 0.333 bps, IEX top-of-book labelled, not NBBO", spy.status === "ok" && Math.abs(spy.spreadBps - 0.3333) < 1e-3 && spy.feed === "IEX top-of-book" && /not the national best bid and offer/.test(spy.source) && spy.notes.some((n) => /NBBO/.test(n)));
+  t("spread: fresh quote is not stale, 3-hour-old quote is", spy.status === "ok" && !spy.stale && old.status === "ok" && old.stale && old.notes.some((n) => /stale/.test(n)));
+  t("spread: crossed quote and provider error are unavailable with reasons", bad2.status === "unavailable" && /crossed/.test(bad2.reason) && err.status === "unavailable" && /no keys/.test(err.reason));
+  t("spread: resilience is stated as not available, with the reason, not faked", sec.resilience.available === false && /needs the quoted spread logged/.test(sec.resilience.reason));
+
+  setFakeEnv();
+  install(() => json({ latestTrade: { p: 600, t: "2026-12-11T20:59:00Z" }, latestQuote: { bp: 599.99, ap: 600.01, bs: 1, as: 2, t: "2026-12-11T20:59:30Z" } }));
+  const tob = await alpaca.fetchTopOfBook("SPY");
+  t("Alpaca top of book: reads the snapshot's latestQuote from the IEX feed", tob.bid === 599.99 && tob.ask === 600.01 && tob.feed === "iex" && new URL(calls[0].url).searchParams.get("feed") === "iex" && /snapshot/.test(calls[0].url) && tob.quoteTimeMs === Date.parse("2026-12-11T20:59:30Z"));
+  install(() => json({ latestTrade: { p: 600 } }));
+  let threw = null;
+  try { await alpaca.fetchTopOfBook("SPY"); } catch (e) { threw = e; }
+  t("Alpaca top of book: no quote throws NoPriceError, never zeros", threw && (threw.code === "NO_PRICE"), String(threw));
+  install(() => json({ latestQuote: { bp: 0, ap: 100 } }));
+  threw = null;
+  try { await alpaca.fetchTopOfBook("SPY"); } catch (e) { threw = e; }
+  t("Alpaca top of book: a zero bid is refused", threw && threw.code === "NO_PRICE");
+}
+
+// ---------------------------------------------------------------- assistant system prompt (VPIN wording)
+{
+  const p = ASSISTANT_SYSTEM_PROMPT;
+  t("assistant prompt: says a bar-approximated VPIN exists in the Calm & Risk tab and is a proxy", /bar-approximated VPIN does exist in the Calm & Risk tab/.test(p) && /proxy, not tick-level VPIN/.test(p));
+  t("assistant prompt: keeps the no-order-book disclaimer", /no tick-by-tick or order-book data feed/.test(p) && /never claim tick-level toxicity or any order-book measure/.test(p));
+  t("assistant prompt: old 'cannot compute VPIN' wording is gone", !/this app can't compute it/.test(p));
 }
 
 console.log(bad === 0 ? "\nAll calm-risk checks passed." : `\n${bad} calm-risk check(s) FAILED.`);

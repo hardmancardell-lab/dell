@@ -3,7 +3,9 @@ import { clientIp, SlidingWindowLimiter, tooManyRequests } from "@/lib/access/ra
 import { CALM_RISK_SYMBOLS, SECTION_NAMES, type SectionName } from "@/lib/calm-risk/types";
 import { computeVolSection } from "@/lib/calm-risk/vol-service";
 import { computeMacroSection } from "@/lib/calm-risk/macro-service";
-import { liveMacroDeps, liveVolDeps } from "@/lib/calm-risk/live-deps";
+import { computeVpinSection } from "@/lib/calm-risk/vpin-service";
+import { computeSpreadSection } from "@/lib/calm-risk/spread-service";
+import { liveMacroDeps, liveSpreadDeps, liveVolDeps, liveVpinDeps } from "@/lib/calm-risk/live-deps";
 
 export const maxDuration = 60;
 
@@ -29,6 +31,10 @@ export async function GET(request: Request) {
         return NextResponse.json(await computeVolSection(CALM_RISK_SYMBOLS, liveVolDeps(nowMs)), { headers: { "cache-control": "private, max-age=60" } });
       case "macro":
         return NextResponse.json(await computeMacroSection(liveMacroDeps(nowMs)), { headers: { "cache-control": "private, max-age=300" } });
+      case "vpin":
+        return NextResponse.json(await computeVpinSection(CALM_RISK_SYMBOLS, liveVpinDeps(nowMs)), { headers: { "cache-control": "private, max-age=120" } });
+      case "spread":
+        return NextResponse.json(await computeSpreadSection(CALM_RISK_SYMBOLS, liveSpreadDeps(nowMs)), { headers: { "cache-control": "private, max-age=30" } });
       default:
         return NextResponse.json({ error: `Section ${section} is not built yet.` }, { status: 501 });
     }

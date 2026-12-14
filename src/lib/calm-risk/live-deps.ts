@@ -1,11 +1,14 @@
 // Live provider wiring for the Calm & Risk sections (server only). The pure logic and the offline tests never import this file.
 import * as tradier from "@/lib/data/tradier";
-import { fetchOptionsChain, fetchQuote } from "@/lib/data/market-data";
+import { fetchMinuteBars, fetchOptionsChain, fetchQuote } from "@/lib/data/market-data";
+import { fetchTopOfBook } from "@/lib/data/alpaca";
 import { getDailyBars } from "@/lib/agents/trading-agent/skills/daily-bars";
 import { getCurrentRiskFreeRate } from "@/lib/agents/trading-agent/skills/options-calculator";
 import { isRegularSession, sessionDateET } from "@/lib/agents/trading-agent/skills/option-flow-snapshot";
 import { fetchFredSeries } from "@/lib/data/fred";
 import type { MacroDeps } from "./macro-service";
+import type { SpreadDeps } from "./spread-service";
+import type { VpinDeps } from "./vpin-service";
 import type { VolDeps } from "./vol-service";
 
 function isMockMode(): boolean {
@@ -50,4 +53,12 @@ export function liveVolDeps(nowMs: number): VolDeps {
 
 export function liveMacroDeps(nowMs: number): MacroDeps {
   return { nowMs, fetchSeries: (id, limit) => fetchFredSeries(id, limit) };
+}
+
+export function liveVpinDeps(nowMs: number): VpinDeps {
+  return { nowMs, fetchMinuteBars: (symbol, start, end) => fetchMinuteBars(symbol, start, end, 300) };
+}
+
+export function liveSpreadDeps(nowMs: number): SpreadDeps {
+  return { nowMs, fetchTopOfBook };
 }
