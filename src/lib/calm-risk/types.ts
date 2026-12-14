@@ -176,7 +176,8 @@ export interface ConformalSummary {
   hitRate: number | null;
   evaluated: number;
   calibrationN: number;
-  lastDay: { scorePct: number; halfWidthPct: number; covered: boolean } | null;
+  /** The most recent return against the interval in force for it. `sigma` = |return| / EWMA forecast. */
+  lastDay: { date: string; scorePct: number; sigma: number; halfWidthPct: number; covered: boolean } | null;
 }
 
 export interface RiskCard extends CardMeta {
@@ -211,7 +212,7 @@ export interface LedgerCandidate {
   severity: Severity;
   /** The distance in `distance_unit`; null for fixed-rule trips that have no own-history distribution. */
   statistical_distance: number | null;
-  distance_unit: "sigma" | "percentile" | "vol_points" | "none";
+  distance_unit: "sigma" | "percentile" | "none";
   detail: string;
 }
 

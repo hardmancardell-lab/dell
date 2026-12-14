@@ -36,7 +36,7 @@ export async function computeRiskForTicker(symbol: string, deps: RiskDeps): Prom
       hitRate: c?.hitRate ?? null,
       evaluated: c?.evaluated ?? 0,
       calibrationN: c?.calibrationN ?? 0,
-      lastDay: c?.lastDay ? { scorePct: pct(returns[returns.length - 1]), halfWidthPct: pct(c.lastDay.halfWidth), covered: c.lastDay.covered } : null,
+      lastDay: c?.lastDay ? { date: rows[rows.length - 1].date, scorePct: pct(returns[returns.length - 1]), sigma: c.lastDay.score, halfWidthPct: pct(c.lastDay.halfWidth), covered: c.lastDay.covered } : null,
     };
   });
 

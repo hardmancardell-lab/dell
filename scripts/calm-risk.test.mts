@@ -12,6 +12,10 @@ import * as VS from "../src/lib/calm-risk/vol-service.ts";
 import * as MS from "../src/lib/calm-risk/macro-service.ts";
 import * as VP from "../src/lib/calm-risk/vpin-service.ts";
 import * as RK from "../src/lib/calm-risk/risk-service.ts";
+import * as AR from "../src/lib/calm-risk/anomaly-rules.ts";
+import * as LS from "../src/lib/calm-risk/ledger-service.ts";
+import { evaluateAndLog } from "../src/lib/calm-risk/ledger-evaluate.ts";
+import * as LDB from "../src/lib/data/anomaly-ledger-db.ts";
 import * as SP from "../src/lib/calm-risk/spread-service.ts";
 import { ASSISTANT_SYSTEM_PROMPT } from "../src/lib/agents/assistant/system-prompt.ts";
 import { setFakeEnv, install, json, calls } from "./fixtures/fake-fetch.mts";
@@ -406,6 +410,128 @@ const vpDeps = (bars, over = {}) => ({ nowMs: NOW, fetchMinuteBars: async () => 
   t("provider error: unavailable with the reason", err.status === "unavailable" && /no bars/.test(err.reason));
   const crash = await RK.computeRiskForTicker("TST", { nowMs: NOW, dailyReturns: async () => [...rets.slice(0, 269), { date: "2026-12-11", ret: -0.12 }] });
   t("a -12% day after calm data: the last day sits outside the 95% interval in force for it", crash.status === "ok" && crash.conformal[0].lastDay && crash.conformal[0].lastDay.covered === false && crash.conformal[0].lastDay.scorePct < -11);
+}
+
+// ---------------------------------------------------------------- anomaly rules, de-duplication, ledger database layer, routes
+const okVrp = (ticker, vrp) => ({ status: "ok", ticker, vrp, iv: 0.2 + vrp, rv: 0.2, rvWindow: 21, rvFrom: "2026-11-10", rvTo: "2026-12-11", source: "Tradier + Alpaca" });
+const okSkew = (ticker, skew) => ({ status: "ok", ticker, skew, ivPut25: 0.3, ivCall25: 0.3 - skew, expiration: "2027-01-15", dte: 32, source: "Tradier" });
+const macroTile = (id, sp) => ({ status: "ok", id, label: `Tile ${id}`, fredSeries: id.toUpperCase(), unit: "u", stressDirection: "high", latest: 5, latestDate: "2026-12-10", percentile: sp, stressPercentile: sp, n: 780, windowFrom: "2023-12-10", state: "stress" });
+const vpinCard = (ticker, percentile) => ({ status: "ok", ticker, current: 0.4, percentile, seriesN: 200, sessions: 5, window: 50 });
+const riskCard = (ticker, covered95, covered99, sigma = 5) => ({ status: "ok", ticker, source: "Alpaca", conformal: [{ coverage: 0.95, lastDay: { date: "2026-12-11", scorePct: -4.5, sigma, halfWidthPct: 2.1, covered: covered95 } }, { coverage: 0.99, lastDay: { date: "2026-12-11", scorePct: -4.5, sigma, halfWidthPct: 2.9, covered: covered99 } }] });
+{
+  const sections = {
+    vol: { vrp: [okVrp("SPY", 0.02), okVrp("QQQ", -0.01), okVrp("NVDA", -0.07), { status: "unavailable", ticker: "DELL", reason: "x", source: "y" }], skew: [okSkew("SPY", 0.06), okSkew("QQQ", 0.11), okSkew("NVDA", 0.16)] },
+    macro: { tiles: [macroTile("vix", 94.9), macroTile("hy", 96), macroTile("ig", 99.5), { status: "ok", id: "dgs", stressPercentile: null }, { status: "unavailable", id: "nfci" }] },
+    vpin: { cards: [vpinCard("SPY", 94), vpinCard("QQQ", 99.9)] },
+    risk: { cards: [riskCard("SPY", true, true), riskCard("NVDA", false, true), riskCard("DELL", false, false, 7)] },
+  };
+  const c = AR.evaluateAnomalies(sections);
+  const f = (m, tk, sev) => c.find((x) => x.source_module === m && x.ticker === tk && (!sev || x.severity === sev));
+  t("VRP rule: +2 pts no row, -1 pt WARNING, -7 pts CRITICAL", !f("vrp", "SPY") && f("vrp", "QQQ", "WARNING") && f("vrp", "NVDA", "CRITICAL"));
+  t("VRP rows carry no invented distance (fixed rule) and state the rule", f("vrp", "QQQ").statistical_distance === null && f("vrp", "QQQ").distance_unit === "none" && /fixed/.test(f("vrp", "QQQ").detail));
+  t("skew rule: 6 pts none, 11 WARNING, 16 CRITICAL", !f("skew25", "SPY") && f("skew25", "QQQ", "WARNING") && f("skew25", "NVDA", "CRITICAL"));
+  t("macro rule: 94.9th none, 96th WARNING, 99.5th CRITICAL; context and unavailable tiles never trip", c.filter((x) => x.source_module === "macro").length === 2 && !c.some((x) => x.source_module === "macro" && /vix/i.test(x.metric_flagged)))
+  const macro = c.filter((x) => x.source_module === "macro");
+  t("macro rows: percentile distance with unit, n and window in the detail", macro.length === 2 && macro.every((x) => x.distance_unit === "percentile" && x.statistical_distance >= 95 && /780 observations since 2023-12-10/.test(x.detail)) && macro.find((x) => x.statistical_distance === 99.5).severity === "CRITICAL");
+  t("VPIN rule: 94th none, 99.9th WARNING and never CRITICAL (proxy)", !f("vpin", "SPY") && f("vpin", "QQQ", "WARNING") && !c.some((x) => x.source_module === "vpin" && x.severity === "CRITICAL"));
+  t("risk rule: inside both = none; outside 95 only = WARNING; outside 99 = CRITICAL with sigma distance", !f("risk", "SPY") && f("risk", "NVDA", "WARNING") && f("risk", "DELL", "CRITICAL") && f("risk", "DELL").distance_unit === "sigma" && f("risk", "DELL").statistical_distance === 7);
+  t("risk detail says conformal coverage is approximate", /approximate/.test(f("risk", "DELL").detail));
+  t("no sections: no candidates, no crash", AR.evaluateAnomalies({}).length === 0 && AR.evaluateAnomalies({ vol: null, macro: null }).length === 0);
+  t("the rules text covers all five modules and the dedup rule is stated", AR.LEDGER_RULES.length === 5 && /24 hours/.test(AR.LEDGER_DEDUP_RULE));
+  t("dedup key includes the New York date", AR.dedupKey(c[0], NOW).endsWith("|2026-12-14") && AR.dedupKey(c[0], Date.UTC(2026, 11, 15, 2, 0)).endsWith("|2026-12-14"));
+
+  // ---- de-duplication against a fake store
+  const rowsStore: any[] = [];
+  const store = {
+    recentSince: async (since) => rowsStore.filter((r) => r.timestamp >= since),
+    insertIgnoringDuplicates: async (rows) => {
+      const out = [];
+      for (const r of rows) if (!rowsStore.some((x) => x.dedup_key === r.dedup_key)) { rowsStore.push(r); out.push(r); }
+      return out;
+    },
+  };
+  const r1 = await LS.logBreaches(c, NOW, store);
+  t("first evaluation logs every breach", r1.logged.length === c.length && rowsStore.length === c.length && r1.skippedDuplicates === 0, `${r1.logged.length}/${c.length}`);
+  const r2 = await LS.logBreaches(c, NOW + 5 * 60_000, store);
+  t("a refresh minutes later logs nothing (same breach not re-logged)", r2.logged.length === 0 && r2.skippedDuplicates === c.length && rowsStore.length === c.length);
+  const r3 = await LS.logBreaches(c, NOW + 23 * 3600_000, store);
+  t("still nothing 23 hours later", r3.logged.length === 0);
+  const r4 = await LS.logBreaches(c, NOW + 25 * 3600_000, store);
+  t("a breach still present after 24 hours is logged again (new day)", r4.logged.length === c.length, String(r4.logged.length));
+  const esc = c.filter((x) => x.source_module === "vrp" && x.ticker === "QQQ").map((x) => ({ ...x, severity: "CRITICAL" }));
+  const r5 = await LS.logBreaches(esc, NOW + 25 * 3600_000 + 60_000, store);
+  t("escalation WARNING -> CRITICAL on the same metric is a new row", r5.logged.length === 1 && r5.logged[0].severity === "CRITICAL");
+  const raced = await store.insertIgnoringDuplicates([{ ...r1.logged[0] }]);
+  t("the unique dedup_key backstop refuses a concurrent duplicate", raced.length === 0);
+  t("every logged row has timestamp, ticker, module, metric, severity, distance, detail", rowsStore.every((r) => r.timestamp && r.ticker && r.source_module && r.metric_flagged && (r.severity === "WARNING" || r.severity === "CRITICAL") && "statistical_distance" in r && r.detail && r.dedup_key));
+
+  // ---- evaluateAndLog: partial section failures and a missing table
+  const loaders = (over = {}) => ({ vol: async () => sections.vol, macro: async () => sections.macro, vpin: async () => sections.vpin, risk: async () => sections.risk, ...over });
+  const fresh = { recentSince: async () => [], insertIgnoringDuplicates: async (rows) => rows };
+  const ev = await evaluateAndLog(NOW, loaders({ macro: async () => { throw new Error("FRED_API_KEY is not set."); } }), fresh);
+  t("a failed section is reported and skipped, the rest still evaluate", ev.sections.macro.ok === false && /FRED_API_KEY/.test(ev.sections.macro.error) && ev.sections.vol.ok && ev.candidates.every((x) => x.source_module !== "macro") && ev.candidates.length > 0);
+  const missing = { recentSince: async () => { throw new LDB.LedgerUnavailable("Ledger not set up yet: the anomaly_ledger table does not exist."); }, insertIgnoringDuplicates: async () => [] };
+  const nr = await evaluateAndLog(NOW, loaders(), missing);
+  t("table missing: the breaches are still listed, nothing is written, and the reason says the ledger is not set up", nr.logged.length === 0 && nr.candidates.length > 0 && /not set up yet/.test(nr.ledgerNotReady));
+  const other = { recentSince: async () => { throw new Error("Supabase request failed (500)"); }, insertIgnoringDuplicates: async () => [] };
+  let thrown = null;
+  try { await evaluateAndLog(NOW, loaders(), other); } catch (e) { thrown = e; }
+  t("an unrelated database error is not swallowed as 'not set up'", thrown && /500/.test(thrown.message));
+}
+
+// ---- database layer on a fake Supabase (fake fetch)
+{
+  const saved = { u: process.env.SUPABASE_URL, k: process.env.SUPABASE_SERVICE_ROLE_KEY };
+  delete process.env.SUPABASE_URL; delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+  let e1 = null;
+  try { await LDB.listLedger(); } catch (e) { e1 = e; }
+  t("no Supabase config: LedgerUnavailable (a clear message), not a crash", e1 instanceof LDB.LedgerUnavailable && /not set up yet/.test(e1.message));
+  process.env.SUPABASE_URL = "https://fake.supabase.test"; process.env.SUPABASE_SERVICE_ROLE_KEY = "FAKE-SERVICE-KEY";
+  install(() => json({ code: "PGRST205", message: "Could not find the table 'public.anomaly_ledger' in the schema cache" }, 404));
+  let e2 = null;
+  try { await LDB.listLedger(); } catch (e) { e2 = e; }
+  t("table missing (PGRST205): LedgerUnavailable naming the migration file", e2 instanceof LDB.LedgerUnavailable && /2026-12-13_anomaly_ledger\.sql/.test(e2.message));
+  const rowJson = { id: "1", timestamp: "2026-12-14T15:00:00+00:00", ticker: "SPY", source_module: "vrp", metric_flagged: "VRP", severity: "WARNING", statistical_distance: "96.5", distance_unit: "percentile", detail: "d", dedup_key: "k" };
+  install(() => json([rowJson]));
+  const rows = await LDB.listLedger({ severity: "CRITICAL", ticker: "SPY", limit: 5000 });
+  const u = new URL(calls[0].url);
+  t("list: newest first, filters sent as eq.*, limit capped at 200, service key sent in headers only", u.searchParams.get("order") === "timestamp.desc" && u.searchParams.get("severity") === "eq.CRITICAL" && u.searchParams.get("ticker") === "eq.SPY" && u.searchParams.get("limit") === "200" && calls[0].init.headers.apikey === "FAKE-SERVICE-KEY" && !calls[0].url.includes("FAKE-SERVICE-KEY"));
+  t("list: numeric strings become numbers and the timestamp is ISO", rows[0].statistical_distance === 96.5 && rows[0].timestamp === "2026-12-14T15:00:00.000Z");
+  let bad1 = null;
+  try { await LDB.listLedger({ ticker: "SPY&select=*" }); } catch (e) { bad1 = e; }
+  t("list: a ticker with query-string characters is refused before any request", bad1 && /ticker must be/.test(bad1.message));
+  install(() => json([rowJson], 201));
+  await LDB.insertIgnoringDuplicates([{ ...rowJson, statistical_distance: 96.5, timestamp: "2026-12-14T15:00:00.000Z" }]);
+  const post = calls[0];
+  t("insert: POST with on_conflict=dedup_key and resolution=ignore-duplicates", post.init.method === "POST" && /on_conflict=dedup_key/.test(post.url) && /ignore-duplicates/.test(post.init.headers.Prefer));
+  t("insert: nothing to insert makes no request", (await LDB.insertIgnoringDuplicates([])).length === 0 && calls.length === 1);
+  if (saved.u === undefined) delete process.env.SUPABASE_URL; else process.env.SUPABASE_URL = saved.u;
+  if (saved.k === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY; else process.env.SUPABASE_SERVICE_ROLE_KEY = saved.k;
+}
+
+// ---- routes (fake fetch only; every case returns before a real provider is called)
+{
+  process.env.SUPABASE_URL = "https://fake.supabase.test"; process.env.SUPABASE_SERVICE_ROLE_KEY = "FAKE-SERVICE-KEY";
+  const route = await import("../src/app/api/anomaly-ledger/route.ts");
+  install(() => json({ code: "42P01", message: 'relation "anomaly_ledger" does not exist' }, 404));
+  const g0 = await route.GET(new Request("http://localhost/api/anomaly-ledger"));
+  const b0 = await g0.json();
+  t("GET with no table: 200, ready:false and a reason (the dashboard shows 'ledger not set up yet')", g0.status === 200 && b0.ready === false && /not set up yet/.test(b0.reason) && Array.isArray(b0.rows) && b0.rules.length === 5);
+  install(() => json([{ id: "1", timestamp: "2026-12-14T15:00:00Z", ticker: "SPY", source_module: "vrp", metric_flagged: "VRP", severity: "WARNING", statistical_distance: null, distance_unit: "none", detail: "d", dedup_key: "k" }]));
+  const g1 = await route.GET(new Request("http://localhost/api/anomaly-ledger?severity=WARNING&ticker=spy"));
+  const b1 = await g1.json();
+  t("GET with the table: rows newest first with the rules and the dedup rule", g1.status === 200 && b1.ready === true && b1.rows.length === 1 && /24 hours/.test(b1.dedupRule) && new URL(calls[0].url).searchParams.get("ticker") === "eq.SPY");
+  t("GET rejects an unknown severity and a malformed ticker", (await route.GET(new Request("http://localhost/api/anomaly-ledger?severity=INFO"))).status === 400 && (await route.GET(new Request("http://localhost/api/anomaly-ledger?ticker=A%26B"))).status === 400);
+  install(() => json({ message: "boom" }, 500));
+  const g5 = await route.GET(new Request("http://localhost/api/anomaly-ledger"));
+  t("GET with a database error that is not 'missing table' is a 500 with a message, not an unhandled throw", g5.status === 500);
+  const cron = await import("../src/app/api/cron/anomaly-ledger/route.ts");
+  process.env.CRON_SECRET = "s3cret";
+  t("cron route: no secret or the wrong secret is 401", (await cron.GET(new Request("http://localhost/api/cron/anomaly-ledger"))).status === 401 && (await cron.GET(new Request("http://localhost/api/cron/anomaly-ledger", { headers: { authorization: "Bearer nope" } }))).status === 401);
+  delete process.env.CRON_SECRET;
+  delete process.env.SUPABASE_URL; delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const calm = await import("../src/app/api/calm-risk/route.ts");
+  t("calm-risk route: a missing or unknown section is a 400", (await calm.GET(new Request("http://localhost/api/calm-risk"))).status === 400 && (await calm.GET(new Request("http://localhost/api/calm-risk?section=nope"))).status === 400);
 }
 
 console.log(bad === 0 ? "\nAll calm-risk checks passed." : `\n${bad} calm-risk check(s) FAILED.`);
