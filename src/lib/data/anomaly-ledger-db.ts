@@ -52,16 +52,19 @@ async function request<T>(path: string, init: { method: string; body?: unknown; 
   return (await res.json()) as T;
 }
 
+/** A PostgREST row: columns arrive as JSON values of unknown type; each is converted explicitly below. */
+type Row = Record<string, unknown>;
+
 const num = (v: unknown): number | null => (v === null || v === undefined ? null : Number.isFinite(Number(v)) ? Number(v) : null);
 
-export function fromRow(o: Record<string, any>): LedgerRow {
+export function fromRow(o: Row): LedgerRow {
   return {
-    id: o.id,
-    timestamp: new Date(o.timestamp).toISOString(),
+    id: o.id === undefined || o.id === null ? undefined : String(o.id),
+    timestamp: new Date(String(o.timestamp)).toISOString(),
     ticker: String(o.ticker),
-    source_module: o.source_module,
+    source_module: String(o.source_module) as LedgerRow["source_module"],
     metric_flagged: String(o.metric_flagged),
-    severity: o.severity,
+    severity: o.severity === "CRITICAL" ? "CRITICAL" : "WARNING",
     statistical_distance: num(o.statistical_distance),
     distance_unit: o.distance_unit === "sigma" || o.distance_unit === "percentile" ? o.distance_unit : "none",
     detail: String(o.detail ?? ""),
@@ -89,21 +92,21 @@ export async function listLedger(filter: ListFilter = {}): Promise<LedgerRow[]> 
     if (!/^[A-Z0-9.\-]{1,12}$/.test(filter.ticker)) throw new Error("ticker must be 1 to 12 letters, digits, dots or dashes.");
     q.set("ticker", `eq.${filter.ticker}`);
   }
-  const rows = await request<Record<string, any>[]>(`${TABLE}?${q.toString()}`, { method: "GET" });
+  const rows = await request<Row[]>(`${TABLE}?${q.toString()}`, { method: "GET" });
   return rows.map(fromRow);
 }
 
 /** The rows logged since `sinceIso`, for the 24-hour de-duplication check. */
 export async function recentSince(sinceIso: string): Promise<Pick<LedgerRow, "ticker" | "source_module" | "metric_flagged" | "severity" | "timestamp">[]> {
   const q = new URLSearchParams({ select: "ticker,source_module,metric_flagged,severity,timestamp", timestamp: `gte.${sinceIso}`, limit: "1000" });
-  const rows = await request<Record<string, any>[]>(`${TABLE}?${q.toString()}`, { method: "GET" });
-  return rows.map((o) => ({ ticker: o.ticker, source_module: o.source_module, metric_flagged: o.metric_flagged, severity: o.severity, timestamp: new Date(o.timestamp).toISOString() }));
+  const rows = await request<Row[]>(`${TABLE}?${q.toString()}`, { method: "GET" });
+  return rows.map((o) => ({ ticker: String(o.ticker), source_module: String(o.source_module) as LedgerRow["source_module"], metric_flagged: String(o.metric_flagged), severity: (o.severity === "CRITICAL" ? "CRITICAL" : "WARNING") as Severity, timestamp: new Date(String(o.timestamp)).toISOString() }));
 }
 
 /** Inserts rows, ignoring any whose dedup_key already exists; returns only the rows actually inserted. */
 export async function insertIgnoringDuplicates(rows: LedgerRow[]): Promise<LedgerRow[]> {
   if (rows.length === 0) return [];
   const body = rows.map((r) => ({ timestamp: r.timestamp, ticker: r.ticker, source_module: r.source_module, metric_flagged: r.metric_flagged, severity: r.severity, statistical_distance: r.statistical_distance, distance_unit: r.distance_unit, detail: r.detail, dedup_key: r.dedup_key }));
-  const inserted = await request<Record<string, any>[]>(`${TABLE}?on_conflict=dedup_key`, { method: "POST", body, prefer: "resolution=ignore-duplicates,return=representation" });
+  const inserted = await request<Row[]>(`${TABLE}?on_conflict=dedup_key`, { method: "POST", body, prefer: "resolution=ignore-duplicates,return=representation" });
   return inserted.map(fromRow);
 }

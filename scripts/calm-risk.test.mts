@@ -16,6 +16,8 @@ import * as AR from "../src/lib/calm-risk/anomaly-rules.ts";
 import * as LS from "../src/lib/calm-risk/ledger-service.ts";
 import { evaluateAndLog } from "../src/lib/calm-risk/ledger-evaluate.ts";
 import * as LDB from "../src/lib/data/anomaly-ledger-db.ts";
+import { renderToStaticMarkup } from "react-dom/server";
+import { createElement } from "react";
 import * as SP from "../src/lib/calm-risk/spread-service.ts";
 import { ASSISTANT_SYSTEM_PROMPT } from "../src/lib/agents/assistant/system-prompt.ts";
 import { setFakeEnv, install, json, calls } from "./fixtures/fake-fetch.mts";
@@ -532,6 +534,26 @@ const riskCard = (ticker, covered95, covered99, sigma = 5) => ({ status: "ok", t
   delete process.env.SUPABASE_URL; delete process.env.SUPABASE_SERVICE_ROLE_KEY;
   const calm = await import("../src/app/api/calm-risk/route.ts");
   t("calm-risk route: a missing or unknown section is a 400", (await calm.GET(new Request("http://localhost/api/calm-risk"))).status === 400 && (await calm.GET(new Request("http://localhost/api/calm-risk?section=nope"))).status === 400);
+}
+
+// ---------------------------------------------------------------- tab and charts render (server-side render of the loading state; no network)
+{
+  const { MarketCalmRiskTab } = await import("../src/components/MarketCalmRiskTab.tsx");
+  const { LineChart, SmileChart, ReturnBars } = await import("../src/components/CalmRiskCharts.tsx");
+  const html = renderToStaticMarkup(createElement(MarketCalmRiskTab));
+  t("tab renders its disclosure, every section title and the ledger controls", /Research and education, not advice/.test(html) && /Not advice, paper only/.test(html) && /Volatility risk premium/.test(html) && /25-delta IV skew/.test(html) && /VIX and funding/.test(html) && /VPIN \(bar-approximated, IEX volume only\)/.test(html) && /Quoted spread/.test(html) && /Risk level/.test(html) && /Anomaly ledger/.test(html) && /Evaluate signals and log new breaches/.test(html));
+  t("tab says plainly it does not size or place orders", /nothing on this tab sizes or places an order/.test(html));
+  const line = renderToStaticMarkup(createElement(LineChart, { points: [{ x: "a", y: 1 }, { x: "b", y: 3 }, { x: "c", y: 2 }], unit: "percent", refs: [{ value: 2.5, label: "IV", color: "var(--verdict)" }], description: "test chart" }));
+  t("line chart: role=img, text alternative, axis range in words, reference line labelled", /role="img"/.test(line) && /aria-label="test chart"/.test(line) && /Axis in percent/.test(line) && />IV</.test(line));
+  t("line chart with fewer than 2 points says so instead of drawing", /Not enough points/.test(renderToStaticMarkup(createElement(LineChart, { points: [{ x: "a", y: 1 }], unit: "u", description: "d" }))));
+  const smile = renderToStaticMarkup(createElement(SmileChart, { smile: [{ delta: -0.4, iv: 0.3, right: "p" }, { delta: -0.25, iv: 0.27, right: "p" }, { delta: 0.25, iv: 0.2, right: "c" }, { delta: 0.4, iv: 0.19, right: "c" }], ivPut25: 0.27, ivCall25: 0.2, description: "smile" }));
+  t("smile chart marks both 25-delta points and states the contract count", /25 delta call/.test(smile) && /4 contracts/.test(smile));
+  const bars = renderToStaticMarkup(createElement(ReturnBars, { rows: Array.from({ length: 10 }, (_, i) => ({ date: `d${i}`, retPct: i % 2 ? -1 : 1 })), band: 2, bandLabel: "next-day 95% interval", description: "bars" }));
+  t("return bars start at zero and say the band is drawn at today's width", /bars start at zero/.test(bars) && /today&#x27;s width|today's width|today&apos;s width/.test(bars));
+  const src = readFileSync(join(HERE, "..", "src", "components", "MarketCalmRiskTab.tsx"), "utf8") + readFileSync(join(HERE, "..", "src", "components", "CalmRiskCharts.tsx"), "utf8");
+  t("no colour literals in the tab or charts (theme variables only)", !/["'`]#[0-9a-fA-F]{3,8}["'`]/.test(src) && !/\brgba?\(\s*\d/.test(src));
+  const reg = readFileSync(join(HERE, "..", "src", "lib", "navigation", "trading-structure.ts"), "utf8");
+  t("the tab is registered right after Options in the Trading Agent strip", /g\.id === "options" \? \[g\.id, "calm-risk"\]/.test(reg) && /id: "calm-risk", label: "Market Calm & Risk"/.test(reg));
 }
 
 console.log(bad === 0 ? "\nAll calm-risk checks passed." : `\n${bad} calm-risk check(s) FAILED.`);

@@ -70,6 +70,7 @@ export const InternationalEconomicsTab = dynamic(() => import("@/components/Inte
 export const BondDashboardTab = dynamic(() => import("@/components/BondDashboardTab").then((m) => m.BondDashboardTab), { loading: TabLoading });
 export const YieldCurveTab = dynamic(() => import("@/components/YieldCurveTab").then((m) => m.YieldCurveTab), { loading: TabLoading });
 export const YieldAlertThresholdTab = dynamic(() => import("@/components/YieldAlertThresholdTab").then((m) => m.YieldAlertThresholdTab), { loading: TabLoading });
+export const MarketCalmRiskTab = dynamic(() => import("@/components/MarketCalmRiskTab").then((m) => m.MarketCalmRiskTab), { loading: TabLoading });
 export const OptionsDashboardTab = dynamic(() => import("@/components/OptionsDashboardTab").then((m) => m.OptionsDashboardTab), { loading: TabLoading });
 export const GammaHeatMapTab = dynamic(() => import("@/components/GammaHeatMapTab").then((m) => m.GammaHeatMapTab), { loading: TabLoading });
 export const OptionFlowTab = dynamic(() => import("@/components/OptionFlowTab").then((m) => m.OptionFlowTab), { loading: TabLoading });

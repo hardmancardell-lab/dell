@@ -39,6 +39,7 @@ export const ASSET_GROUPS: AssetGroup[] = [
 export const TRADING_WIDE_TABS: Array<{ id: string; label: string }> = [
   { id: "guided-signals", label: "Guided Signals" },
   { id: "news-hub", label: "News" },
+  { id: "calm-risk", label: "Market Calm & Risk" },
   { id: "glossary", label: "Glossary" },
   { id: "alerts", label: "Alerts" },
   { id: "paper-trading", label: "Paper Trading" },
@@ -54,7 +55,8 @@ export const TRADING_SECTION_ORDER: string[] = [
   "guided-signals",
   STUDIES_SECTION.id,
   "news-hub",
-  ...ASSET_GROUPS.map((g) => g.id),
+  // Market Calm & Risk sits right after Options, next to the other options dashboards.
+  ...ASSET_GROUPS.flatMap((g) => (g.id === "options" ? [g.id, "calm-risk"] : [g.id])),
   "glossary",
   "alerts",
   "paper-trading",

@@ -19,6 +19,7 @@ import {
   GuidedTradeSignalsTab,
   IndustryImpactTab,
   ModernPortfolioTab,
+  MarketCalmRiskTab,
   PaperTradingTab,
   PortfolioDashboardTab,
   PortfolioMethodologyTab,
@@ -592,6 +593,21 @@ export default async function Home() {
                           <h1 className="text-2xl font-semibold tracking-tight mt-1 mb-6">Options</h1>
                           <NavScope>
                             <AssetGroupWorkspace groupId="options" />
+                          </NavScope>
+                        </div>
+                      ),
+                    },
+                    {
+                      id: "calm-risk",
+                      label: "Market Calm & Risk",
+                      content: (
+                        <div>
+                          <div className="text-xs uppercase tracking-wide text-zinc-500 font-medium">
+                            Trading Agent &middot; Market Calm &amp; Risk
+                          </div>
+                          <h1 className="text-2xl font-semibold tracking-tight mt-1 mb-6">Market Calm &amp; Risk</h1>
+                          <NavScope>
+                            <MarketCalmRiskTab />
                           </NavScope>
                         </div>
                       ),

@@ -67,6 +67,7 @@ export type StudyComponentKey =
   | "InternationalCentralBanksView"
   | "InternationalEconomicsTab"
   | "LowOfDayTimingTab"
+  | "MarketCalmRiskTab"
   | "NewsHubTab"
   | "OptionFlowTab"
   | "OptionsCalculatorTab"
@@ -738,6 +739,19 @@ export const STUDIES: StudyEntry[] = [
   },
 
   // ---------------------------------------------------------------- Sections other teams built.
+  // Market Calm & Risk: a trading-wide dashboard tab (VRP, 25-delta IV skew, VIX and funding stress, bar-approximated VPIN, quoted spread, VaR/ES and conformal interval, anomaly ledger).
+  {
+    id: "calm-risk",
+    title: "Market Calm & Risk",
+    question: "Is the market calm or stressed today, judged by options pricing, put skew, funding and credit spreads, order-flow imbalance and tail risk?",
+    category: "Reference and tools",
+    assetClasses: [],
+    needs: NO_NEEDS,
+    runTime: "About 10 to 30 seconds",
+    component: "MarketCalmRiskTab",
+    keywords: "vrp variance risk premium implied realized volatility skew 25 delta vix funding credit stress vpin spread var expected shortfall cvar conformal anomaly ledger calm risk",
+    variants: { all: { props: {} } },
+  },
   // News Hub: live. NewsHubTab (commit 234070b) is a trading-wide tool with its own Trading Agent tab, "News".
   {
     id: "news-hub",
