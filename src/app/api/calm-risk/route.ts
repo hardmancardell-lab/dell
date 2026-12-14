@@ -2,7 +2,8 @@ import { NextResponse } from "next/server";
 import { clientIp, SlidingWindowLimiter, tooManyRequests } from "@/lib/access/rate-limit";
 import { CALM_RISK_SYMBOLS, SECTION_NAMES, type SectionName } from "@/lib/calm-risk/types";
 import { computeVolSection } from "@/lib/calm-risk/vol-service";
-import { liveVolDeps } from "@/lib/calm-risk/live-deps";
+import { computeMacroSection } from "@/lib/calm-risk/macro-service";
+import { liveMacroDeps, liveVolDeps } from "@/lib/calm-risk/live-deps";
 
 export const maxDuration = 60;
 
@@ -26,6 +27,8 @@ export async function GET(request: Request) {
     switch (section) {
       case "vol":
         return NextResponse.json(await computeVolSection(CALM_RISK_SYMBOLS, liveVolDeps(nowMs)), { headers: { "cache-control": "private, max-age=60" } });
+      case "macro":
+        return NextResponse.json(await computeMacroSection(liveMacroDeps(nowMs)), { headers: { "cache-control": "private, max-age=300" } });
       default:
         return NextResponse.json({ error: `Section ${section} is not built yet.` }, { status: 501 });
     }

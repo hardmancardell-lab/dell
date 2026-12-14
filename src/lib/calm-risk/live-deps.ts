@@ -4,6 +4,8 @@ import { fetchOptionsChain, fetchQuote } from "@/lib/data/market-data";
 import { getDailyBars } from "@/lib/agents/trading-agent/skills/daily-bars";
 import { getCurrentRiskFreeRate } from "@/lib/agents/trading-agent/skills/options-calculator";
 import { isRegularSession, sessionDateET } from "@/lib/agents/trading-agent/skills/option-flow-snapshot";
+import { fetchFredSeries } from "@/lib/data/fred";
+import type { MacroDeps } from "./macro-service";
 import type { VolDeps } from "./vol-service";
 
 function isMockMode(): boolean {
@@ -44,4 +46,8 @@ export function liveVolDeps(nowMs: number): VolDeps {
       return { rate: r.ratePercent / 100, source: `FRED ${r.seriesId} ${r.asOfDate}` };
     },
   };
+}
+
+export function liveMacroDeps(nowMs: number): MacroDeps {
+  return { nowMs, fetchSeries: (id, limit) => fetchFredSeries(id, limit) };
 }

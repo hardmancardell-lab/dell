@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import * as M from "../src/lib/calm-risk/math.ts";
 import * as OV from "../src/lib/calm-risk/options-vol.ts";
 import * as VS from "../src/lib/calm-risk/vol-service.ts";
+import * as MS from "../src/lib/calm-risk/macro-service.ts";
 import { blackScholesPrice } from "../src/lib/agents/trading-agent/black-scholes.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -266,6 +267,42 @@ const deps = (over = {}) => ({
   t("one chain fails: VRP falls back to the other expiry and says so", oneBad.vrp.status === "ok" && oneBad.vrp.ivMethod === "single-expiry");
   const sect = await VS.computeVolSection(["AAA", "BBB", "CCC"], deps({ fetchSpot: async (s) => { if (s === "BBB") throw new Error("no quote"); return { price: SPOT }; } }));
   t("one failing ticker never blanks the others", sect.vrp.length === 3 && sect.vrp[0].status === "ok" && sect.vrp[1].status === "unavailable" && sect.vrp[2].status === "ok");
+}
+
+
+// ---------------------------------------------------------------- FRED tiles on a recorded fixture (real FRED data, recorded 2026-12-13)
+const FRED = JSON.parse(readFileSync(join(HERE, "fixtures", "calm_risk_2026-12-13", "fred_series.json"), "utf8"));
+const fredDeps = (over = {}) => ({
+  nowMs: NOW,
+  fetchSeries: async (id: string, limit: number) => (FRED.series[id] ?? []).slice(-limit).map(([date, value]) => ({ date, value })),
+  ...over,
+});
+{
+  const sec = await MS.computeMacroSection(fredDeps());
+  const byId = Object.fromEntries(sec.tiles.map((x) => [x.id, x]));
+  t("macro section returns every tile", sec.tiles.length === MS.MACRO_TILES.length && sec.tiles.every((x) => x.status === "ok"), JSON.stringify(sec.tiles.map((x) => [x.id, x.status])));
+  t("VIX tile: latest is the recorded 2026-12-10 close (26.23) with its date", byId.vix.latest === 26.23 && byId.vix.latestDate === "2026-12-10", JSON.stringify([byId.vix.latest, byId.vix.latestDate]));
+  t("VIX tile: percentile is computed on the trailing 3 years and reports n", byId.vix.n > 700 && byId.vix.n < 800 && byId.vix.windowFrom >= "2023-12-10" && byId.vix.percentile > 50, JSON.stringify([byId.vix.n, byId.vix.windowFrom, byId.vix.percentile]));
+  const vixWin = FRED.series.VIXCLS.filter(([d, v]) => d >= "2023-12-10" && v !== null).map(([, v]) => v);
+  const manual = ((vixWin.filter((v) => v < 26.23).length + 0.5 * vixWin.filter((v) => v === 26.23).length) / vixWin.length) * 100;
+  t("VIX percentile equals an independent count over the fixture", close(byId.vix.percentile, manual, 1e-9), `${byId.vix.percentile} vs ${manual}`);
+  t("VIX state follows its percentile and the stated thresholds", byId.vix.state === MS.stateFromStressPercentile(byId.vix.stressPercentile) && /75th/.test(byId.vix.stateRule) && /90th/.test(byId.vix.stateRule));
+  t("curve tiles read stress in the LOW direction", byId.t10y2y.stressDirection === "low" && close(byId.t10y2y.stressPercentile, 100 - byId.t10y2y.percentile, 1e-9));
+  t("DGS3MO is a context level: no calm/watch/stress state", byId.dgs3mo.state === "context" && byId.dgs3mo.stressPercentile === null);
+  const sofr = new Map(FRED.series.SOFR.map(([d, v]) => [d, v]));
+  const dtb = new Map(FRED.series.DTB3.map(([d, v]) => [d, v]));
+  t("SOFR minus bill tile = SOFR - DTB3 on the latest shared date", close(byId["sofr-bill"].latest, Math.round((sofr.get(byId["sofr-bill"].latestDate) - dtb.get(byId["sofr-bill"].latestDate)) * 1e6) / 1e6, 1e-9) && byId["sofr-bill"].derivedFrom?.join() === "SOFR,DTB3");
+  t("weekly series (NFCI) keep their own n", byId.nfci.n > 100 && byId.nfci.n < 170, String(byId.nfci.n));
+  t("notes list what was left out on purpose (TED, VVIX)", sec.notIncluded.some((n) => /TED/.test(n)) && sec.notIncluded.some((n) => /VVIX/.test(n)));
+  t("every OK tile has a source note path: FRED series id and a history for the sparkline", sec.tiles.every((x) => x.status !== "ok" || (x.fredSeries && x.history.length > 100)));
+
+  const noKey = await MS.computeMacroSection(fredDeps({ fetchSeries: async () => { throw new Error("FRED_API_KEY is not set."); } }));
+  t("no FRED key: every tile is unavailable with the reason, nothing is invented", noKey.tiles.every((x) => x.status === "unavailable" && /FRED_API_KEY/.test(x.reason)));
+  const partial = await MS.computeMacroSection(fredDeps({ fetchSeries: async (id, limit) => { if (id === "NFCI") throw new Error("FRED 500"); return (FRED.series[id] ?? []).slice(-limit).map(([date, value]) => ({ date, value })); } }));
+  t("one failing series leaves the other tiles intact", partial.tiles.find((x) => x.id === "nfci").status === "unavailable" && partial.tiles.find((x) => x.id === "vix").status === "ok");
+  const sparse = MS.buildTile(MS.MACRO_TILES[0], [{ date: "2026-12-01", value: 20 }, { date: "2026-12-02", value: 21 }]);
+  t("fewer than 30 observations: no percentile is produced", "reason" in sparse && /at least 30/.test(sparse.reason));
+  t("state thresholds: 74 calm, 75 watch, 90 stress", MS.stateFromStressPercentile(74) === "calm" && MS.stateFromStressPercentile(75) === "watch" && MS.stateFromStressPercentile(90) === "stress");
 }
 
 console.log(bad === 0 ? "\nAll calm-risk checks passed." : `\n${bad} calm-risk check(s) FAILED.`);
