@@ -11,6 +11,7 @@ import * as OV from "../src/lib/calm-risk/options-vol.ts";
 import * as VS from "../src/lib/calm-risk/vol-service.ts";
 import * as MS from "../src/lib/calm-risk/macro-service.ts";
 import * as VP from "../src/lib/calm-risk/vpin-service.ts";
+import * as RK from "../src/lib/calm-risk/risk-service.ts";
 import * as SP from "../src/lib/calm-risk/spread-service.ts";
 import { ASSISTANT_SYSTEM_PROMPT } from "../src/lib/agents/assistant/system-prompt.ts";
 import { setFakeEnv, install, json, calls } from "./fixtures/fake-fetch.mts";
@@ -383,6 +384,28 @@ const vpDeps = (bars, over = {}) => ({ nowMs: NOW, fetchMinuteBars: async () => 
   t("assistant prompt: says a bar-approximated VPIN exists in the Calm & Risk tab and is a proxy", /bar-approximated VPIN does exist in the Calm & Risk tab/.test(p) && /proxy, not tick-level VPIN/.test(p));
   t("assistant prompt: keeps the no-order-book disclaimer", /no tick-by-tick or order-book data feed/.test(p) && /never claim tick-level toxicity or any order-book measure/.test(p));
   t("assistant prompt: old 'cannot compute VPIN' wording is gone", !/this app can't compute it/.test(p));
+}
+
+// ---------------------------------------------------------------- risk card
+{
+  const g = rng(21);
+  const dates = makeCloses(270, 0.01, 9).map((c) => c.date);
+  const rets = dates.map((date) => ({ date, ret: 0.012 * gauss(g) }));
+  const c = await RK.computeRiskForTicker("TST", { nowMs: NOW, dailyReturns: async () => rets });
+  t("risk card ok with n, date range and source", c.status === "ok" && c.n === 270 && c.from === dates[0] && c.to === dates[269] && /Alpaca/.test(c.source));
+  const sorted = rets.map((r) => r.ret).sort((a, b) => a - b);
+  t("risk card VaR95 (percent) equals the hand-picked order statistic floor(n x 0.05)", c.status === "ok" && close(c.tails[0].var, -sorted[Math.floor(270 * 0.05)] * 100, 1e-9));
+  t("risk card ES >= VaR at both levels, 99% tail is a handful of days", c.status === "ok" && c.tails.every((x) => x.es >= x.var) && c.tails[1].tailN <= 4 && c.tails[0].tailN >= 10, JSON.stringify(c.tails));
+  t("risk card carries the sparse-tail warning and the approximate-coverage warning", c.status === "ok" && c.notes.some((n) => /Tails are sparse/.test(n)) && c.notes.some((n) => /approximate/.test(n) && /not/.test(n)));
+  t("risk card: conformal 95% shows realised hit-rate with n beside the nominal level", c.status === "ok" && c.conformal[0].coverage === 0.95 && c.conformal[0].evaluated > 100 && Math.abs(c.conformal[0].hitRate - 0.95) < 0.06 && c.conformal[0].halfWidthPct > 0, JSON.stringify(c.conformal[0]));
+  t("risk card: EWMA next-day vol is in the right range (about 1.2%)", c.status === "ok" && c.ewmaNextDayVolPct > 0.6 && c.ewmaNextDayVolPct < 2.4, String(c.ewmaNextDayVolPct));
+  t("risk card keeps 60 recent returns for the chart", c.status === "ok" && c.recent.length === 60);
+  const short = await RK.computeRiskForTicker("TST", { nowMs: NOW, dailyReturns: async () => rets.slice(0, 25) });
+  t("under 30 returns: unavailable with the count", short.status === "unavailable" && /only 25/.test(short.reason));
+  const err = await RK.computeRiskForTicker("TST", { nowMs: NOW, dailyReturns: async () => { throw new Error("no bars"); } });
+  t("provider error: unavailable with the reason", err.status === "unavailable" && /no bars/.test(err.reason));
+  const crash = await RK.computeRiskForTicker("TST", { nowMs: NOW, dailyReturns: async () => [...rets.slice(0, 269), { date: "2026-12-11", ret: -0.12 }] });
+  t("a -12% day after calm data: the last day sits outside the 95% interval in force for it", crash.status === "ok" && crash.conformal[0].lastDay && crash.conformal[0].lastDay.covered === false && crash.conformal[0].lastDay.scorePct < -11);
 }
 
 console.log(bad === 0 ? "\nAll calm-risk checks passed." : `\n${bad} calm-risk check(s) FAILED.`);

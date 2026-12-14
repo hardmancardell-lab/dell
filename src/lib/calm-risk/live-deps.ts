@@ -6,7 +6,9 @@ import { getDailyBars } from "@/lib/agents/trading-agent/skills/daily-bars";
 import { getCurrentRiskFreeRate } from "@/lib/agents/trading-agent/skills/options-calculator";
 import { isRegularSession, sessionDateET } from "@/lib/agents/trading-agent/skills/option-flow-snapshot";
 import { fetchFredSeries } from "@/lib/data/fred";
+import { fetchReturnsFor } from "@/lib/agents/trading-agent/skills/portfolio-analytics";
 import type { MacroDeps } from "./macro-service";
+import type { RiskDeps } from "./risk-service";
 import type { SpreadDeps } from "./spread-service";
 import type { VpinDeps } from "./vpin-service";
 import type { VolDeps } from "./vol-service";
@@ -61,4 +63,20 @@ export function liveVpinDeps(nowMs: number): VpinDeps {
 
 export function liveSpreadDeps(nowMs: number): SpreadDeps {
   return { nowMs, fetchTopOfBook };
+}
+
+export function liveRiskDeps(nowMs: number): RiskDeps {
+  return {
+    nowMs,
+    async dailyReturns(symbol) {
+      const r = await fetchReturnsFor(symbol);
+      if (r.error) throw new Error(r.error);
+      const today = sessionDateET(nowMs);
+      const open = isRegularSession(nowMs);
+      return [...r.returnsByDate.entries()]
+        .filter(([date]) => !(open && date === today))
+        .sort((a, b) => a[0].localeCompare(b[0]))
+        .map(([date, ret]) => ({ date, ret }));
+    },
+  };
 }

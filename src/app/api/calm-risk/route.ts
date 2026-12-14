@@ -5,7 +5,8 @@ import { computeVolSection } from "@/lib/calm-risk/vol-service";
 import { computeMacroSection } from "@/lib/calm-risk/macro-service";
 import { computeVpinSection } from "@/lib/calm-risk/vpin-service";
 import { computeSpreadSection } from "@/lib/calm-risk/spread-service";
-import { liveMacroDeps, liveSpreadDeps, liveVolDeps, liveVpinDeps } from "@/lib/calm-risk/live-deps";
+import { computeRiskSection } from "@/lib/calm-risk/risk-service";
+import { liveMacroDeps, liveRiskDeps, liveSpreadDeps, liveVolDeps, liveVpinDeps } from "@/lib/calm-risk/live-deps";
 
 export const maxDuration = 60;
 
@@ -35,6 +36,8 @@ export async function GET(request: Request) {
         return NextResponse.json(await computeVpinSection(CALM_RISK_SYMBOLS, liveVpinDeps(nowMs)), { headers: { "cache-control": "private, max-age=120" } });
       case "spread":
         return NextResponse.json(await computeSpreadSection(CALM_RISK_SYMBOLS, liveSpreadDeps(nowMs)), { headers: { "cache-control": "private, max-age=30" } });
+      case "risk":
+        return NextResponse.json(await computeRiskSection(CALM_RISK_SYMBOLS, liveRiskDeps(nowMs)), { headers: { "cache-control": "private, max-age=300" } });
       default:
         return NextResponse.json({ error: `Section ${section} is not built yet.` }, { status: 501 });
     }
